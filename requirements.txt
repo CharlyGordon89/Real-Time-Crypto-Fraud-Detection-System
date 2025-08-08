@@ -1,0 +1,11 @@
+pydantic>=2
+pydantic-settings>=2
+aiokafka>=0.10
+websockets>=12
+requests>=2
+psycopg[binary,pool]>=3
+prometheus-client>=0.20
+uvloop>=0.19; sys_platform != "win32"
+faust-streaming>=0.10
+pyyaml>=6
+pytest>=8
