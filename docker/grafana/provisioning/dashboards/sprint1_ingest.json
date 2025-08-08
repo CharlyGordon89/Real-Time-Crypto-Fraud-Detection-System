@@ -1,0 +1,31 @@
+{
+  "id": null,
+  "title": "Sprint 1 - Ingest (Starter)",
+  "timezone": "browser",
+  "schemaVersion": 39,
+  "version": 1,
+  "panels": [
+    {
+      "type": "graph",
+      "title": "Ingest Messages/sec (binance_ws)",
+      "targets": [
+        {
+          "expr": "rate(ingest_messages_total{service=\"binance_ws\"}[1m])",
+          "legendFormat": "msgs/sec"
+        }
+      ],
+      "gridPos": {"x":0,"y":0,"w":12,"h":8}
+    },
+    {
+      "type": "graph",
+      "title": "Ingest Latency p99 (binance_ws)",
+      "targets": [
+        {
+          "expr": "histogram_quantile(0.99, sum(rate(ingest_latency_seconds_bucket{service=\"binance_ws\"}[5m])) by (le))",
+          "legendFormat": "p99"
+        }
+      ],
+      "gridPos": {"x":12,"y":0,"w":12,"h":8}
+    }
+  ]
+}
