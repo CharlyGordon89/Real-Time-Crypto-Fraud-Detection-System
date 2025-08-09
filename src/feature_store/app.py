@@ -10,6 +10,8 @@ import psycopg
 from src.common.config import settings
 from src.common.logging import get_logger
 
+from src.feature_store.features_graph import GraphFeatures
+
 logger = get_logger("feature_store")
 
 # ---- Metrics
@@ -18,6 +20,7 @@ FS_LAT = Histogram("fs_calc_latency_seconds", "Feature calc latency", buckets=(.
 FS_QUEUE = Gauge("fs_queue_depth", "Feature queue depth")
 
 # ---- PG DDL
+
 CREATE_SQL = """
 CREATE TABLE IF NOT EXISTS trade_features (
   ts_ms BIGINT NOT NULL,
@@ -29,15 +32,22 @@ CREATE TABLE IF NOT EXISTS trade_features (
   vol_30s REAL,
   trades_30s INT,
   buy_ratio_30s REAL,
+  deg_cent_maker_60s REAL,
+  deg_cent_taker_60s REAL,
+  edge_count_60s REAL,
+  repeat_pair_10s REAL,
   PRIMARY KEY (ts_ms, symbol)
 );
 """
 
 INSERT_SQL = """
-INSERT INTO trade_features (ts_ms,symbol,price,quantity,vwap_30s,vwap_dev,vol_30s,trades_30s,buy_ratio_30s)
-VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s)
+INSERT INTO trade_features
+(ts_ms,symbol,price,quantity,vwap_30s,vwap_dev,vol_30s,trades_30s,buy_ratio_30s,
+ deg_cent_maker_60s,deg_cent_taker_60s,edge_count_60s,repeat_pair_10s)
+VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
 ON CONFLICT (ts_ms, symbol) DO NOTHING;
 """
+
 
 def pg_conn():
     dsn = "postgresql://{u}:{p}@{h}:{port}/{db}".format(
@@ -148,6 +158,7 @@ async def run_feature_store():
     producer = AIOKafkaProducer(bootstrap_servers=broker, linger_ms=5)
 
     FS = FeatureStore()
+    GF = GraphFeatures()
 
     await consumer.start()
     await producer.start()
@@ -183,13 +194,27 @@ async def run_feature_store():
                             **feats,
                         }
 
+                        graph_feats = GF.update_and_features(
+                            symbol=d["symbol"],
+                            ts_ms=trade.ts,
+                            price=trade.price,
+                            qty=trade.qty,
+                            is_buyer_maker=bool(d["is_buyer_maker"]),
+                            )
+                        record.update(graph_feats)
+
+
                         # write to PG
                         with pg_conn() as conn, conn.cursor() as cur:
+                            
                             cur.execute(INSERT_SQL, (
                                 record["ts_ms"], record["symbol"], record["price"], record["quantity"],
                                 record["vwap_30s"], record["vwap_dev"], record["vol_30s"],
-                                record["trades_30s"], record["buy_ratio_30s"]
-                            ))
+                                record["trades_30s"], record["buy_ratio_30s"],
+                                record.get("deg_cent_maker_60s"), record.get("deg_cent_taker_60s"),
+                                record.get("edge_count_60s"), record.get("repeat_pair_10s"),
+                                ))
+
 
                         # publish compact to Kafka
                         await producer.send_and_wait(out_topic, json.dumps(record, separators=(",", ":")).encode("utf-8"))

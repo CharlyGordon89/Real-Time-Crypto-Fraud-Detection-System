@@ -10,3 +10,4 @@ faust-streaming>=0.10
 pyyaml>=6
 pytest>=8
 REQ
+networkx>=3
