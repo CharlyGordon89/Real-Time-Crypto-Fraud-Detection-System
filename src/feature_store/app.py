@@ -3,6 +3,7 @@ from dataclasses import dataclass
 from typing import Deque, Dict, Optional
 from collections import deque
 
+import pandas as pd
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from prometheus_client import Counter, Histogram, Gauge, start_http_server
 
@@ -25,6 +26,26 @@ FS_LAT = Histogram(
     buckets=(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1),
 )
 FS_QUEUE = Gauge("fs_queue_depth", "Feature queue depth")
+
+# ---- Drift Metrics
+DRIFT_FEATURE_RATE = Gauge(
+    "drift_feature_rate",
+    "Rate of detected feature drift (0.0 - 1.0)",
+    ["feature"]
+)
+DRIFT_LABEL_RATE = Gauge(
+    "drift_label_rate",
+    "Rate of detected label drift (0.0 - 1.0)"
+)
+DRIFT_FEATURE_COUNT = Counter(
+    "drift_feature_detected_total",
+    "Total number of feature drift detections",
+    ["feature"]
+)
+DRIFT_LABEL_COUNT = Counter(
+    "drift_label_detected_total",
+    "Total number of label drift detections"
+)
 
 # ---- Base PG DDL
 CREATE_SQL = """
@@ -80,9 +101,7 @@ class Rolling30s:
                 self.buys -= 1
 
     def vwap(self) -> Optional[float]:
-        if self.sum_q <= 0:
-            return None
-        return self.sum_pq / max(self.sum_q, 1e-12)
+        return None if self.sum_q <= 0 else self.sum_pq / max(self.sum_q, 1e-12)
 
     def vol(self) -> Optional[float]:
         if self.n <= 1:
@@ -119,12 +138,6 @@ class FeatureStore:
         feats["vwap_dev"] = None if vwap30 is None else (trade.price - vwap30) / vwap30
         return feats
 
-    def update(self, symbol: str, trade: Trade) -> Dict[str, Optional[float]]:
-        return self.update_temporal(symbol, trade)
-
-# ---- Drift Detector instance ----
-drift_detector = DriftDetector(feature_threshold=0.2, label_threshold=0.1)
-
 async def run_feature_store():
     broker = settings.kafka_broker
     in_topic = os.getenv("FEATURES_INPUT_TOPIC", "trades.labeled")
@@ -148,6 +161,7 @@ async def run_feature_store():
 
     FS = FeatureStore()
     GF = GraphFeatures()
+    drift_detector = DriftDetector(feature_threshold=0.2, label_threshold=0.1)
 
     with POOL.connection() as conn, conn.cursor() as cur:
         cur.execute(CREATE_SQL)
@@ -164,7 +178,6 @@ async def run_feature_store():
             total_msgs = sum(len(m) for m in batch.values())
             if total_msgs:
                 FS_QUEUE.set(total_msgs)
-
             for tp, msgs in batch.items():
                 for msg in msgs:
                     t0 = time.perf_counter()
@@ -176,13 +189,13 @@ async def run_feature_store():
                             qty=float(d.get("quantity") or d.get("qty") or 0.0),
                             is_buy=not bool(d["is_buyer_maker"]),
                         )
-                        record: Dict[str, Optional[float]] = {
+                        record = {
                             "ts_ms": trade.ts,
                             "symbol": d["symbol"],
                             "price": trade.price,
                             "quantity": trade.qty,
+                            "label": (d.get("synthetic_label") or None),
                         }
-                        record["label"] = (d.get("synthetic_label") or None)
 
                         record.update(FS.update_temporal(d["symbol"], trade))
                         graph_feats = GF.update_and_features(
@@ -194,25 +207,31 @@ async def run_feature_store():
                         )
                         record.update(graph_feats)
 
-                        # ---- Drift Detection ----
+                        # ---- Drift detection
                         if not drift_detector.feature_baselines:
                             drift_detector.set_feature_baseline("price", pd.Series([trade.price]))
                             drift_detector.set_feature_baseline("quantity", pd.Series([trade.qty]))
                             if record.get("label") is not None:
                                 drift_detector.set_label_baseline(pd.Series([record["label"]]))
                         else:
-                            price_msg = drift_detector.detect_feature_drift("price", pd.Series([trade.price]))
-                            qty_msg = drift_detector.detect_feature_drift("quantity", pd.Series([trade.qty]))
-                            if price_msg:
-                                logger.warning(price_msg)
-                            if qty_msg:
-                                logger.warning(qty_msg)
+                            for feat_name, feat_value in [("price", trade.price), ("quantity", trade.qty)]:
+                                drift_msg = drift_detector.detect_feature_drift(feat_name, pd.Series([feat_value]))
+                                if drift_msg:
+                                    logger.warning(drift_msg)
+                                    DRIFT_FEATURE_COUNT.labels(feature=feat_name).inc()
+                                    DRIFT_FEATURE_RATE.labels(feature=feat_name).set(1.0)
+                                else:
+                                    DRIFT_FEATURE_RATE.labels(feature=feat_name).set(0.0)
+
                             if record.get("label") is not None:
                                 label_msg = drift_detector.detect_label_drift(pd.Series([record["label"]]))
                                 if label_msg:
                                     logger.warning(label_msg)
+                                    DRIFT_LABEL_COUNT.inc()
+                                    DRIFT_LABEL_RATE.set(1.0)
+                                else:
+                                    DRIFT_LABEL_RATE.set(0.0)
 
-                        # ---- DB schema + insert ----
                         with POOL.connection() as conn, conn.cursor() as cur:
                             dyn = {
                                 k: v
@@ -234,13 +253,11 @@ async def run_feature_store():
                             vals = [record[c] for c in cols]
                             cur.execute(sql, vals)
 
-                        # ---- Publish to Kafka ----
                         await producer.send_and_wait(
                             out_topic, json.dumps(record, separators=(",", ":")).encode("utf-8")
                         )
                         FS_COUNTER.labels(status="ok").inc()
                         FS_LAT.observe(time.perf_counter() - t0)
-
                     except Exception as e:
                         logger.exception("feature calc error: %s", e)
                         FS_COUNTER.labels(status="error").inc()
