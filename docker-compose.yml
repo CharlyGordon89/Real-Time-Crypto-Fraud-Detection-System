@@ -1,4 +1,4 @@
-# Compose v2+ (no 'version' key)
+# Compose v2 (no "version" key)
 networks:
   fraudnet:
     driver: bridge
@@ -15,9 +15,7 @@ services:
       redpanda start --overprovisioned --node-id=0
       --kafka-addr PLAINTEXT://0.0.0.0:9092
       --advertise-kafka-addr PLAINTEXT://redpanda:9092
-    ports:
-      - "9092:9092"   # Kafka
-      - "9644:9644"   # Admin API
+    ports: [ "9092:9092", "9644:9644" ]
     volumes:
       - redpanda_data:/var/lib/redpanda/data
     healthcheck:
@@ -29,13 +27,11 @@ services:
 
   kafka-ui:
     image: provectuslabs/kafka-ui:latest
-    ports:
-      - "8080:8080"
+    ports: [ "8080:8080" ]
     environment:
       KAFKA_CLUSTERS_0_NAME: local
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: redpanda:9092
-    depends_on:
-      - redpanda
+    depends_on: [redpanda]
     networks: [fraudnet]
 
   postgres:
@@ -44,8 +40,7 @@ services:
       POSTGRES_USER: fraud
       POSTGRES_PASSWORD: fraud
       POSTGRES_DB: fraud
-    ports:
-      - "5432:5432"
+    ports: [ "5432:5432" ]
     volumes:
       - pg_data:/var/lib/postgresql/data
     healthcheck:
@@ -59,8 +54,7 @@ services:
     image: prom/prometheus:v2.54.1
     volumes:
       - ./docker/prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
-    ports:
-      - "9090:9090"
+    ports: [ "9090:9090" ]
     networks: [fraudnet]
 
   grafana:
@@ -72,8 +66,55 @@ services:
       - grafana_data:/var/lib/grafana
       - ./docker/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
       - ./docker/grafana/provisioning/dashboards:/etc/grafana/provisioning/dashboards:ro
-    ports:
-      - "3000:3000"
-    depends_on:
-      - prometheus
+    ports: [ "3000:3000" ]
+    depends_on: [prometheus]
+    networks: [fraudnet]
+
+  binance_ws:
+    build:
+      context: .
+      dockerfile: src/binance_ws/Dockerfile
+    environment:
+      KAFKA_BROKER: redpanda:9092
+      BINANCE_SYMBOLS: "BTCUSDT,ETHUSDT"
+      PROMETHEUS_PORT: 8000
+      SERVICE_NAME: binance_ws
+    depends_on: [redpanda]
+    ports: [ "8000:8000" ]
+    networks: [fraudnet]
+
+  fraud_synth:
+    build:
+      context: .
+      dockerfile: src/fraud_synth/Dockerfile
+    depends_on: [redpanda]
+    networks: [fraudnet]
+
+  sec_filings:
+    build:
+      context: .
+      dockerfile: src/sec_filings/Dockerfile
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: fraud
+      POSTGRES_USER: fraud
+      POSTGRES_PASSWORD: fraud
+      SEC_USER_AGENT: "Ruslan <your-email@example.com>"
+    depends_on: [redpanda, postgres]
+    networks: [fraudnet]
+
+  feature_store:
+    build:
+      context: .
+      dockerfile: src/feature_store/Dockerfile
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: fraud
+      POSTGRES_USER: fraud
+      POSTGRES_PASSWORD: fraud
+      FEATURES_INPUT_TOPIC: "trades.labeled"
+      FEATURES_OUTPUT_TOPIC: "features"
+      FEATURES_PROM_PORT: "8001"
+    depends_on: [redpanda, postgres]
+    ports: [ "8001:8001" ]
     networks: [fraudnet]

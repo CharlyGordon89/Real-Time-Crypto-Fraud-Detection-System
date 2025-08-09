@@ -9,3 +9,4 @@ uvloop>=0.19; sys_platform != "win32"
 faust-streaming>=0.10
 pyyaml>=6
 pytest>=8
+REQ
