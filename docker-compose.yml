@@ -19,11 +19,12 @@ services:
     volumes:
       - redpanda_data:/var/lib/redpanda/data
     healthcheck:
-      test: ["CMD-SHELL", "rpk cluster info --brokers=redpanda:9092 >/dev/null 2>&1 || exit 1"]
-      interval: 10s
-      timeout: 5s
-      retries: 10
+      test: ["CMD", "curl", "-f", "http://localhost:9644/v1/status/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
     networks: [fraudnet]
+    restart: unless-stopped
 
   kafka-ui:
     image: provectuslabs/kafka-ui:latest
@@ -46,9 +47,11 @@ services:
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U fraud -d fraud"]
       interval: 10s
-      timeout: 5s
-      retries: 10
+      timeout: 3s
+      retries: 20
     networks: [fraudnet]
+    restart: unless-stopped
+    
 
   prometheus:
     image: prom/prometheus:v2.54.1
@@ -115,9 +118,19 @@ services:
       FEATURES_INPUT_TOPIC: "trades.labeled"
       FEATURES_OUTPUT_TOPIC: "features"
       FEATURES_PROM_PORT: "8001"
-    depends_on: [redpanda, postgres]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
     ports: [ "8001:8001" ]
     networks: [fraudnet]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8001/"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
 
   trainer:
     build:
@@ -160,10 +173,30 @@ services:
       ALERT_THRESHOLD_MAX: "0.98"
       ALERT_HYSTERESIS: "0.02"
       TOP_K_EXPL: "5"
-    depends_on: [redpanda, postgres]
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redpanda:
+        condition: service_healthy
     ports:
       - "8002:8002"
     volumes:
       - ./models:/models   # to read baseline if present
     networks: [fraudnet]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8002/"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+    
+    
+    
+
+
+
+
+
+
 

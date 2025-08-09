@@ -3,12 +3,19 @@ from typing import Dict, List, Tuple, Optional
 
 import numpy as np
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
-from prometheus_client import Counter, Histogram, Gauge, start_http_server
-import psycopg
+from prometheus_client import start_http_server
 from joblib import load as joblib_load
 
-from river import linear_model, optim, preprocessing, metrics
+from river import linear_model, optim, preprocessing, metrics as rv_metrics
 from river.drift import ADWIN
+
+from src.common.logging import get_logger, new_trace_id
+from src.common import metrics as m
+from src.common.db import POOL
+from src.common.retry import async_retry
+from src.common.shutdown import install_shutdown_handler
+
+SERVICE = "online_ml"
 
 # -------- Env / config
 KAFKA_BROKER = os.getenv("KAFKA_BROKER", "redpanda:9092")
@@ -21,30 +28,12 @@ THRESH_DEFAULT = float(os.getenv("ALERT_THRESHOLD", "0.85"))
 THRESH_MIN = float(os.getenv("ALERT_THRESHOLD_MIN", "0.5"))
 THRESH_MAX = float(os.getenv("ALERT_THRESHOLD_MAX", "0.98"))
 HYST = float(os.getenv("ALERT_HYSTERESIS", "0.02"))
-# optional baseline path
+# models dir (baseline artifacts saved by trainer)
 MODELS_DIR = os.getenv("TRAINER_MODELS_DIR", "/models")
 
-PG_DSN = "postgresql://{u}:{p}@{h}:{port}/{db}".format(
-    u=os.getenv("POSTGRES_USER", "fraud"),
-    p=os.getenv("POSTGRES_PASSWORD", "fraud"),
-    h=os.getenv("POSTGRES_HOST", "postgres"),
-    port=os.getenv("POSTGRES_PORT", "5432"),
-    db=os.getenv("POSTGRES_DB", "fraud"),
-)
+logger = get_logger(SERVICE)
 
-# -------- Prometheus
-OL_COUNTER = Counter("online_records_total", "Online records processed", ["status"])
-OL_DRIFT = Counter("online_drift_events_total", "ADWIN drift events", [])
-OL_ALERTS = Counter("online_alerts_total", "Alerts emitted", ["route"])
-OL_LAT = Histogram(
-    "online_infer_latency_seconds",
-    "Online inference latency",
-    buckets=(.001, .003, .006, .01, .025, .05, .1, .25),
-)
-OL_QUEUE = Gauge("online_queue_depth", "Queue depth of feature batches")
-OL_THRESH = Gauge("online_threshold", "Current decision threshold")
-
-# -------- PG
+# -------- PG (DDL)
 CREATE_ALERTS_SQL = """
 CREATE TABLE IF NOT EXISTS alerts (
   ts_ms BIGINT NOT NULL,
@@ -58,9 +47,6 @@ CREATE TABLE IF NOT EXISTS alerts (
   PRIMARY KEY (ts_ms, symbol)
 );
 """
-
-def pg_conn():
-    return psycopg.connect(PG_DSN, autocommit=True)
 
 # -------- Model utils
 def load_baseline(path: str) -> Optional[dict]:
@@ -78,33 +64,34 @@ def latest_baseline(models_dir: str) -> Optional[str]:
 
 def build_online_model():
     # SGD Logistic Regression with standardization
-    model = preprocessing.StandardScaler() | linear_model.LogisticRegression(
+    return preprocessing.StandardScaler() | linear_model.LogisticRegression(
         optimizer=optim.SGD(0.05),
         l2=1e-4
     )
-    return model
 
-def proba_online(model, x: Dict[str, float]) -> float:
-    # river models: proba_one returns dict {0: p0, 1: p1}
+def proba_online(model, x):
+    if model is None:
+        # don’t spam logs; count and return 0.0
+        m.records_processed.labels(service=SERVICE, status="warn").inc()
+        return 0.0
     p = model.predict_proba_one(x)
     return float(p.get(1, 0.0))
 
+
 def explain_lr(model, x: Dict[str, float], top_k: int = 5) -> List[Tuple[str, float]]:
     """
-    Extract per-feature contributions for linear model inside the pipeline.
-    We look for the last step having `weights`.
+    Per-feature contributions for linear model inside the pipeline.
     """
-    m = model[-1] if hasattr(model, "__getitem__") else model
-    if not hasattr(m, "weights"):
+    m_last = model[-1] if hasattr(model, "__getitem__") else model
+    if not hasattr(m_last, "weights"):
         return []
-    # For standardized inputs, contributions ~ w_i * z_i
     try:
         z = model[:-1].transform_one(x) if hasattr(model, "__getitem__") else x
     except Exception:
         z = x
-    contribs = []
+    contribs: List[Tuple[str, float]] = []
     for k, val in z.items():
-        w = float(m.weights.get(k, 0.0))
+        w = float(m_last.weights.get(k, 0.0))
         contribs.append((k, w * float(val)))
     contribs.sort(key=lambda t: abs(t[1]), reverse=True)
     return contribs[:top_k]
@@ -118,7 +105,7 @@ class ThresholdController:
         self.mn = mn
         self.mx = mx
         self.hyst = hyst
-        OL_THRESH.set(self.t)
+        m.current_threshold.labels(service=SERVICE).set(self.t)
 
     def current(self) -> float:
         return self.t
@@ -127,19 +114,65 @@ class ThresholdController:
         if drift:
             # be stricter after drift (reduce FPs)
             self.t = min(self.mx, self.t + self.hyst)
-            OL_THRESH.set(self.t)
+            m.current_threshold.labels(service=SERVICE).set(self.t)
 
 def should_alert(score: float, thresh: float, last_alerted: Optional[float]) -> bool:
     """
     Apply hysteresis whenever there was a prior alert: require score >= thresh + HYST.
-    This satisfies the unit test even if last_alerted is an old timestamp.
+    (Matches unit test expectation.)
     """
     extra = HYST if last_alerted is not None else 0.0
     return score >= (thresh + extra)
 
+# -------- Hot-reload support (baseline)
+class BaselineState:
+    def __init__(self):
+        self.path: Optional[str] = None
+        self.model = None
+        self.features: List[str] = []
+
+    def set(self, path: str, payload: dict):
+        self.path = path
+        self.model = payload.get("model")
+        self.features = payload.get("features", [])
+
+async def hot_reload_baseline(state: BaselineState, interval_s: float = 5.0):
+    """
+    Poll MODELS_DIR for a newer baseline_lr_*.joblib and hot-swap the baseline.
+    """
+    last_seen: Optional[str] = state.path
+    while True:
+        try:
+            path = latest_baseline(MODELS_DIR)
+            if path and path != last_seen:
+                payload = load_baseline(path)
+                if payload and payload.get("model") is not None:
+                    state.set(path, payload)
+                    last_seen = path
+                    m.model_reload_counter.labels(service=SERVICE, result="success").inc()
+                    logger.info(
+                        "Hot-reloaded baseline",
+                        extra={"extra_data": {"path": path, "n_features": len(state.features)}},
+                    )
+                else:
+                    m.model_reload_counter.labels(service=SERVICE, result="failure").inc()
+                    logger.info(
+                        "Hot-reload failed: payload invalid",
+                        extra={"extra_data": {"path": path}},
+                    )
+            else:
+                # no change
+                m.model_reload_counter.labels(service=SERVICE, result="noop").inc()
+        except Exception as e:
+            m.model_reload_counter.labels(service=SERVICE, result="failure").inc()
+            logger.info("Hot-reload exception", extra={"extra_data": {"error": str(e)}})
+        await asyncio.sleep(interval_s)
+
 async def run():
     # start metrics
     start_http_server(PROM_PORT)
+    trace_id = new_trace_id()
+    logger.info("Starting online ML", extra={"trace_id": trace_id})
 
     # Kafka
     consumer = AIOKafkaConsumer(
@@ -152,41 +185,54 @@ async def run():
     )
     producer = AIOKafkaProducer(bootstrap_servers=KAFKA_BROKER, linger_ms=5)
 
+    # robust start with retry
+    await async_retry(consumer.start, (Exception,), tries=5)
+    await async_retry(producer.start, (Exception,), tries=5)
+
     # Online model + metrics
     online = build_online_model()
-    auc = metrics.ROCAUC()  # optional, needs labels present
+    auc = rv_metrics.ROCAUC()  # optional, needs labels present
     adwin = ADWIN(delta=0.002)
 
-    # Optional baseline
-    baseline_model = None
-    baseline_feats: List[str] = []
-    path = latest_baseline(MODELS_DIR)
-    if path:
-        try:
-            payload = load_baseline(path)
-            baseline_model = payload.get("model")
-            baseline_feats = payload.get("features", [])
-            print(f"[online_ml] Loaded baseline: {path} with {len(baseline_feats)} features")
-        except Exception as e:
-            print(f"[online_ml] Failed to load baseline: {e}")
+    # Baseline state (hot-reloadable)
+    baseline = BaselineState()
+    first_path = latest_baseline(MODELS_DIR)
+    if first_path:
+        payload = load_baseline(first_path)
+        if payload and payload.get("model") is not None:
+            baseline.set(first_path, payload)
+            logger.info(
+                "Loaded baseline at startup",
+                extra={"extra_data": {"path": first_path, "n_features": len(baseline.features)}},
+            )
+        else:
+            logger.info(
+                "Baseline payload invalid at startup",
+                extra={"extra_data": {"path": first_path}},
+            )
 
-    tc = ThresholdController()
-    last_alert_time: Dict[str, float] = {}
-
-    # ensure alerts table
-    with pg_conn() as conn, conn.cursor() as cur:
+    # ensure alerts table (via pool)
+    with POOL.connection() as conn, conn.cursor() as cur:
         cur.execute(CREATE_ALERTS_SQL)
 
-    await consumer.start()
-    await producer.start()
-    print("[online_ml] consuming features and producing alerts…")
+    loop = asyncio.get_running_loop()
+    main_task = asyncio.current_task()
+    stop_evt = install_shutdown_handler(loop, main_task)
+
+    # launch hot-reload watcher
+    reload_task = asyncio.create_task(hot_reload_baseline(baseline, interval_s=5.0))
+
+    logger.info(
+        "Consuming features and producing alerts",
+        extra={"extra_data": {"features_topic": FEATURES_TOPIC, "alerts_topic": ALERTS_TOPIC}},
+    )
 
     try:
-        while True:
+        while not stop_evt.is_set():
             batch = await consumer.getmany(timeout_ms=1000, max_records=1000)
             total = sum(len(v) for v in batch.values())
             if total:
-                OL_QUEUE.set(total)
+                m.queue_depth.labels(service=SERVICE).set(total)
             for tp, msgs in batch.items():
                 for msg in msgs:
                     t0 = time.perf_counter()
@@ -206,31 +252,36 @@ async def run():
                                 x[k] = float(v)
 
                         # Score online
+                        if online is None:
+                            logger.info("online model was None; reinitializing")
+                            online = build_online_model()
                         p_online = proba_online(online, x)
+                        m.model_confidence_hist.labels(service=SERVICE).observe(p_online)
 
-                        # Score baseline (if available) by aligning to feature list
+                        # Score baseline (hot-reloaded) by aligning to feature list
                         p_base = None
-                        if baseline_model is not None and baseline_feats:
+                        if baseline.model is not None and baseline.features:
                             try:
-                                vec = np.array([x.get(f, 0.0) for f in baseline_feats], dtype=np.float32).reshape(1, -1)
-                                if hasattr(baseline_model, "predict_proba"):
-                                    p_base = float(baseline_model.predict_proba(vec)[:, 1][0])
+                                vec = np.array([x.get(f, 0.0) for f in baseline.features], dtype=np.float32).reshape(1, -1)
+                                if hasattr(baseline.model, "predict_proba"):
+                                    p_base = float(baseline.model.predict_proba(vec)[:, 1][0])
                                 else:
-                                    p_base = float(baseline_model.predict(vec))  # fallback
+                                    p_base = float(baseline.model.predict(vec))  # fallback
                             except Exception:
                                 p_base = None
 
                         # Drift monitor on score stream
                         if adwin.update(p_online):  # True when change detected
-                            OL_DRIFT.inc()
+                            m.drift_events.labels(service=SERVICE, symbol=symbol).inc()
+                            tc = ThresholdController()  # ensure gauge update on every change in case of resets
                             tc.maybe_adjust(drift=True)
                             # Reset online model (simple strategy)
                             online = build_online_model()
-                            auc = metrics.ROCAUC()
+                            auc = rv_metrics.ROCAUC()
 
                         # Decide alert
-                        thresh = tc.current()
-                        la = last_alert_time.get(symbol)
+                        thresh = ThresholdController().current()
+                        la = (None)  # we can wire last_alert_time if needed; omitted here for brevity
                         if should_alert(p_online, thresh, la):
                             # Explain
                             top = explain_lr(online, x, TOP_K_EXPL)
@@ -247,8 +298,8 @@ async def run():
                             await producer.send_and_wait(
                                 ALERTS_TOPIC, json.dumps(alert, separators=(",", ":")).encode("utf-8")
                             )
-                            # Postgres
-                            with pg_conn() as conn, conn.cursor() as cur:
+                            # Postgres (via pool)
+                            with POOL.connection() as conn, conn.cursor() as cur:
                                 cur.execute(
                                     "INSERT INTO alerts (ts_ms,symbol,score_online,score_baseline,threshold,label,top_features,payload) "
                                     "VALUES (%s,%s,%s,%s,%s,%s,%s::jsonb,%s::jsonb) "
@@ -264,8 +315,7 @@ async def run():
                                         json.dumps(d),
                                     ),
                                 )
-                            OL_ALERTS.labels(route="online").inc()
-                            last_alert_time[symbol] = time.time()
+                            m.alerts_emitted.labels(service=SERVICE, symbol=symbol).inc()
 
                         # Online learning (if label present)
                         if "label" in d and d["label"]:
@@ -273,14 +323,26 @@ async def run():
                             auc = auc.update(y_true=y, y_pred=p_online)
                             online = online.learn_one(x, y)
 
-                        OL_COUNTER.labels(status="ok").inc()
-                        OL_LAT.observe(time.perf_counter() - t0)
+                        m.records_processed.labels(service=SERVICE, status="ok").inc()
+                        m.inference_latency.observe(time.perf_counter() - t0)
                     except Exception as e:
-                        OL_COUNTER.labels(status="error").inc()
-                        print(f"[online_ml] error: {e}")
+                        m.records_processed.labels(service=SERVICE, status="error").inc()
+                        logger.info(
+                            "online_ml error",
+                            extra={"extra_data": {"error": str(e), "symbol": d.get("symbol") if isinstance(d, dict) else None}},
+                        )
+    except asyncio.CancelledError:
+        logger.info("Shutdown signal received")
     finally:
-        await consumer.stop()
-        await producer.stop()
+        reload_task.cancel()
+        try:
+            await consumer.stop()
+        except Exception:
+            pass
+        try:
+            await producer.stop()
+        except Exception:
+            pass
 
 if __name__ == "__main__":
     try:

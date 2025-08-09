@@ -5,10 +5,12 @@ from collections import deque
 
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
 from prometheus_client import Counter, Histogram, Gauge, start_http_server
-import psycopg
 
 from src.common.config import settings
 from src.common.logging import get_logger
+from src.common.db import POOL
+from src.common.retry import async_retry
+from src.common.shutdown import install_shutdown_handler
 from src.feature_store.features_graph import GraphFeatures
 from src.feature_store.utils import ensure_schema
 
@@ -35,24 +37,12 @@ CREATE TABLE IF NOT EXISTS trade_features (
 );
 """
 
-def pg_conn():
-    dsn = "postgresql://{u}:{p}@{h}:{port}/{db}".format(
-        u=os.getenv("POSTGRES_USER", "fraud"),
-        p=os.getenv("POSTGRES_PASSWORD", "fraud"),
-        h=os.getenv("POSTGRES_HOST", "postgres"),
-        port=os.getenv("POSTGRES_PORT", "5432"),
-        db=os.getenv("POSTGRES_DB", "fraud"),
-    )
-    return psycopg.connect(dsn, autocommit=True)
-
-
 @dataclass
 class Trade:
     ts: int
     price: float
     qty: float
     is_buy: bool
-
 
 class Rolling30s:
     """Minimal allocation rolling window for latency < 100ms."""
@@ -108,7 +98,6 @@ class Rolling30s:
     def buy_ratio(self) -> Optional[float]:
         return None if self.n == 0 else self.buys / self.n
 
-
 class FeatureStore:
     def __init__(self):
         self.by_symbol: Dict[str, Rolling30s] = {}
@@ -131,10 +120,9 @@ class FeatureStore:
         feats["vwap_dev"] = None if vwap30 is None else (trade.price - vwap30) / vwap30
         return feats
 
-    # ---- Back-compat shim so tests can call fs.update(...)
+    # Back-compat shim so tests can call fs.update(...)
     def update(self, symbol: str, trade: Trade) -> Dict[str, Optional[float]]:
         return self.update_temporal(symbol, trade)
-
 
 async def run_feature_store():
     broker = settings.kafka_broker
@@ -155,19 +143,25 @@ async def run_feature_store():
     )
     producer = AIOKafkaProducer(bootstrap_servers=broker, linger_ms=5)
 
+    # robust start
+    await async_retry(consumer.start, (Exception,), tries=5)
+    await async_retry(producer.start, (Exception,), tries=5)
+
     FS = FeatureStore()
     GF = GraphFeatures()
 
-    await consumer.start()
-    await producer.start()
-    logger.info("feature_store consuming=%s -> producing=%s", in_topic, out_topic)
-
-    # Ensure base table exists once
-    with pg_conn() as conn, conn.cursor() as cur:
+    # Ensure base table exists once (via pool)
+    with POOL.connection() as conn, conn.cursor() as cur:
         cur.execute(CREATE_SQL)
 
+    loop = asyncio.get_running_loop()
+    main_task = asyncio.current_task()
+    stop_evt = install_shutdown_handler(loop, main_task)
+
+    logger.info("feature_store consuming=%s -> producing=%s", in_topic, out_topic)
+
     try:
-        while True:
+        while not stop_evt.is_set():
             batch = await consumer.getmany(timeout_ms=1000, max_records=1000)
             total_msgs = sum(len(m) for m in batch.values())
             if total_msgs:
@@ -183,20 +177,17 @@ async def run_feature_store():
                             qty=float(d.get("quantity") or d.get("qty") or 0.0),
                             is_buy=not bool(d["is_buyer_maker"]),  # maker=false => buyer is taker
                         )
-                        # ---- build base record
+                        # ---- base record
                         record: Dict[str, Optional[float]] = {
                             "ts_ms": trade.ts,
                             "symbol": d["symbol"],
                             "price": trade.price,
                             "quantity": trade.qty,
                         }
-
-                        # carry forward synthetic label into table (TEXT)
                         record["label"] = (d.get("synthetic_label") or None)
 
-                        # ---- temporal features
+                        # ---- temporal + graph features
                         record.update(FS.update_temporal(d["symbol"], trade))
-                        # ---- graph features
                         graph_feats = GF.update_and_features(
                             symbol=d["symbol"],
                             ts_ms=trade.ts,
@@ -206,20 +197,19 @@ async def run_feature_store():
                         )
                         record.update(graph_feats)
 
-                        # ---- ensure schema & insert
-                        with pg_conn() as conn, conn.cursor() as cur:
-                            # dynamic (REAL) feature columns only
+                        # ---- ensure schema & insert (via pool)
+                        with POOL.connection() as conn, conn.cursor() as cur:
                             dyn = {
                                 k: v
                                 for k, v in record.items()
                                 if k not in ("ts_ms", "symbol", "price", "quantity", "label")
                             }
-                            # ensure label TEXT column exists separately
+                            # ensure label TEXT column exists
                             cur.execute('ALTER TABLE trade_features ADD COLUMN IF NOT EXISTS "label" TEXT;')
                             # ensure numeric feature columns exist
                             ensure_schema(cur, "trade_features", dyn)
 
-                            # build dynamic INSERT for exactly these keys
+                            # dynamic INSERT
                             cols = ["ts_ms", "symbol", "price", "quantity", *sorted(dyn.keys())]
                             if record.get("label") is not None:
                                 cols.append("label")
@@ -234,7 +224,7 @@ async def run_feature_store():
                             vals = [record[c] for c in cols]
                             cur.execute(sql, vals)
 
-                        # ---- publish to Kafka (compact)
+                        # ---- publish to Kafka
                         await producer.send_and_wait(
                             out_topic, json.dumps(record, separators=(",", ":")).encode("utf-8")
                         )
@@ -243,10 +233,17 @@ async def run_feature_store():
                     except Exception as e:
                         logger.exception("feature calc error: %s", e)
                         FS_COUNTER.labels(status="error").inc()
+    except asyncio.CancelledError:
+        logger.info("Shutdown signal received")
     finally:
-        await consumer.stop()
-        await producer.stop()
-
+        try:
+            await consumer.stop()
+        except Exception:
+            pass
+        try:
+            await producer.stop()
+        except Exception:
+            pass
 
 if __name__ == "__main__":
     try:
