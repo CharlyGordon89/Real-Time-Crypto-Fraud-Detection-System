@@ -118,3 +118,25 @@ services:
     depends_on: [redpanda, postgres]
     ports: [ "8001:8001" ]
     networks: [fraudnet]
+
+  trainer:
+    build:
+      context: .
+      dockerfile: src/trainer/Dockerfile
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: fraud
+      POSTGRES_USER: fraud
+      POSTGRES_PASSWORD: fraud
+      TRAINER_MODE: "train" 
+      TRAINER_DAYS: "1"              # last N days pulled
+      TRAINER_LABELS_ONLY: "1"       # set "1" to keep only labeled rows
+      TRAINER_TOP_SYMBOLS: "8"
+      TRAINER_DATA_DIR: "/data"
+      TRAINER_MODELS_DIR: "/models"
+    depends_on: [postgres]
+    volumes:
+      - ./data:/data
+      - ./models:/models
+    networks: [fraudnet]
+

@@ -187,6 +187,9 @@ async def run_feature_store():
                             "price": trade.price,
                             "quantity": trade.qty,
                         }
+
+                        record["label"] = (d.get("synthetic_label") or None)
+
                         # ---- temporal features
                         record.update(FS.update_temporal(d["symbol"], trade))
                         # ---- graph features
@@ -201,12 +204,22 @@ async def run_feature_store():
 
                         # ---- ensure schema & insert
                         with pg_conn() as conn, conn.cursor() as cur:
+                            
                             # Make sure all *feature* columns exist. Exclude base identifiers.
-                            dyn = {k: v for k, v in record.items() if k not in ("ts_ms", "symbol", "price", "quantity")}
+                            dyn = {k: v for k, v in record.items() if k not in ("ts_ms", "symbol", "price", "quantity", "label")}
+
+
+                            # Ensure the TEXT label column exists separately (ensure_schema adds REALs only)
+                            cur.execute('ALTER TABLE trade_features ADD COLUMN IF NOT EXISTS "label" TEXT;')
                             ensure_schema(cur, "trade_features", dyn)
 
                             # Build a dynamic INSERT for exactly these keys (stable order)
                             cols = ["ts_ms", "symbol", "price", "quantity", *sorted(dyn.keys())]
+                            
+                            if record.get("label") is not None:
+                                cols.append("label")
+
+
                             placeholders = ", ".join(["%s"] * len(cols))
                             col_list = ", ".join([f'"{c}"' for c in cols])
                             sql = f'INSERT INTO trade_features ({col_list}) VALUES ({placeholders}) ON CONFLICT (ts_ms, symbol) DO NOTHING;'

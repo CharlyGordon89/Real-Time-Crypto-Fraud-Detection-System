@@ -1,4 +1,4 @@
-.PHONY: up down logs seed grafana-url fmt test
+.PHONY: up down logs seed grafana-url fmt test train-snapshot
 
 up:
 	docker compose up -d
@@ -22,3 +22,7 @@ fmt:
 
 test:
 	pytest -q
+
+train-snapshot:
+	docker compose build trainer
+	docker compose run --rm trainer
