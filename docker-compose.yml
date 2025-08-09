@@ -127,10 +127,12 @@ services:
     networks: [fraudnet]
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8001/"]
-      interval: 10s
+      test: ["CMD-SHELL", "python -c 'import socket; s=socket.socket(); s.settimeout(1); s.connect((\"127.0.0.1\",8001)); s.close()'"]
+      interval: 5s
       timeout: 3s
-      retries: 10
+      retries: 12
+      start_period: 15s
+
 
   trainer:
     build:
@@ -185,12 +187,24 @@ services:
     networks: [fraudnet]
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8002/"]
-      interval: 10s
-      timeout: 3s
-      retries: 10
+      test: ["CMD-SHELL", "python -c 'import socket; s=socket.socket(); s.settimeout(1); s.connect((\"127.0.0.1\",8002)); s.close(); print(\"ok\")'"]
+      interval: 5s
+      timeout: 2s
+      retries: 20
+      start_period: 20s
 
-    
+
+  toxiproxy:
+    image: ghcr.io/shopify/toxiproxy:2.12.0
+    container_name: toxiproxy
+    command: ["-host=0.0.0.0"]
+    ports:
+      - "8474:8474"   # admin API
+      - "8666:8666"   # kafka proxy
+      - "8667:8667"   # postgres proxy
+    restart: unless-stopped
+
+
     
     
 
