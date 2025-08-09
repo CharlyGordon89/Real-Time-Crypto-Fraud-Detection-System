@@ -140,3 +140,30 @@ services:
       - ./models:/models
     networks: [fraudnet]
 
+
+  online_ml:
+    build:
+      context: .
+      dockerfile: src/online_ml/Dockerfile
+    environment:
+      KAFKA_BROKER: redpanda:9092
+      FEATURES_TOPIC: "features"
+      ALERTS_TOPIC: "alerts"
+      ONLINE_PROM_PORT: "8002"
+      POSTGRES_HOST: postgres
+      POSTGRES_DB: fraud
+      POSTGRES_USER: fraud
+      POSTGRES_PASSWORD: fraud
+      TRAINER_MODELS_DIR: "/models"
+      ALERT_THRESHOLD: "0.85"
+      ALERT_THRESHOLD_MIN: "0.5"
+      ALERT_THRESHOLD_MAX: "0.98"
+      ALERT_HYSTERESIS: "0.02"
+      TOP_K_EXPL: "5"
+    depends_on: [redpanda, postgres]
+    ports:
+      - "8002:8002"
+    volumes:
+      - ./models:/models   # to read baseline if present
+    networks: [fraudnet]
+

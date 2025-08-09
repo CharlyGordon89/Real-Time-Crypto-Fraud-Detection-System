@@ -16,8 +16,11 @@ logger = get_logger("feature_store")
 
 # ---- Metrics
 FS_COUNTER = Counter("fs_records_total", "Feature records processed", ["status"])
-FS_LAT = Histogram("fs_calc_latency_seconds", "Feature calc latency",
-                   buckets=(.001, .005, .01, .025, .05, .1, .25, .5, 1))
+FS_LAT = Histogram(
+    "fs_calc_latency_seconds",
+    "Feature calc latency",
+    buckets=(0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1),
+)
 FS_QUEUE = Gauge("fs_queue_depth", "Feature queue depth")
 
 # ---- Base PG DDL (only create the table & mandatory columns).
@@ -31,10 +34,6 @@ CREATE TABLE IF NOT EXISTS trade_features (
   PRIMARY KEY (ts_ms, symbol)
 );
 """
-
-# Insert covers both base and dynamic columns; we build it per-record at runtime.
-# (We keep an old static INSERT around only for illustration; not used.)
-# INSERT_SQL = ...
 
 def pg_conn():
     dsn = "postgresql://{u}:{p}@{h}:{port}/{db}".format(
@@ -132,6 +131,10 @@ class FeatureStore:
         feats["vwap_dev"] = None if vwap30 is None else (trade.price - vwap30) / vwap30
         return feats
 
+    # ---- Back-compat shim so tests can call fs.update(...)
+    def update(self, symbol: str, trade: Trade) -> Dict[str, Optional[float]]:
+        return self.update_temporal(symbol, trade)
+
 
 async def run_feature_store():
     broker = settings.kafka_broker
@@ -188,6 +191,7 @@ async def run_feature_store():
                             "quantity": trade.qty,
                         }
 
+                        # carry forward synthetic label into table (TEXT)
                         record["label"] = (d.get("synthetic_label") or None)
 
                         # ---- temporal features
@@ -204,30 +208,36 @@ async def run_feature_store():
 
                         # ---- ensure schema & insert
                         with pg_conn() as conn, conn.cursor() as cur:
-                            
-                            # Make sure all *feature* columns exist. Exclude base identifiers.
-                            dyn = {k: v for k, v in record.items() if k not in ("ts_ms", "symbol", "price", "quantity", "label")}
-
-
-                            # Ensure the TEXT label column exists separately (ensure_schema adds REALs only)
+                            # dynamic (REAL) feature columns only
+                            dyn = {
+                                k: v
+                                for k, v in record.items()
+                                if k not in ("ts_ms", "symbol", "price", "quantity", "label")
+                            }
+                            # ensure label TEXT column exists separately
                             cur.execute('ALTER TABLE trade_features ADD COLUMN IF NOT EXISTS "label" TEXT;')
+                            # ensure numeric feature columns exist
                             ensure_schema(cur, "trade_features", dyn)
 
-                            # Build a dynamic INSERT for exactly these keys (stable order)
+                            # build dynamic INSERT for exactly these keys
                             cols = ["ts_ms", "symbol", "price", "quantity", *sorted(dyn.keys())]
-                            
                             if record.get("label") is not None:
                                 cols.append("label")
 
-
                             placeholders = ", ".join(["%s"] * len(cols))
                             col_list = ", ".join([f'"{c}"' for c in cols])
-                            sql = f'INSERT INTO trade_features ({col_list}) VALUES ({placeholders}) ON CONFLICT (ts_ms, symbol) DO NOTHING;'
+                            sql = (
+                                f'INSERT INTO trade_features ({col_list}) '
+                                f'VALUES ({placeholders}) '
+                                f'ON CONFLICT (ts_ms, symbol) DO NOTHING;'
+                            )
                             vals = [record[c] for c in cols]
                             cur.execute(sql, vals)
 
                         # ---- publish to Kafka (compact)
-                        await producer.send_and_wait(out_topic, json.dumps(record, separators=(",", ":")).encode("utf-8"))
+                        await producer.send_and_wait(
+                            out_topic, json.dumps(record, separators=(",", ":")).encode("utf-8")
+                        )
                         FS_COUNTER.labels(status="ok").inc()
                         FS_LAT.observe(time.perf_counter() - t0)
                     except Exception as e:
