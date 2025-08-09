@@ -1,5 +1,4 @@
-version: "3.9"
-
+# Compose v2+ (no 'version' key)
 networks:
   fraudnet:
     driver: bridge
@@ -17,31 +16,26 @@ services:
       --kafka-addr PLAINTEXT://0.0.0.0:9092
       --advertise-kafka-addr PLAINTEXT://redpanda:9092
     ports:
-      - "9092:9092"     # Kafka
-      - "9644:9644"     # Admin API
+      - "9092:9092"   # Kafka
+      - "9644:9644"   # Admin API
     volumes:
       - redpanda_data:/var/lib/redpanda/data
     healthcheck:
-      test: ["CMD-SHELL", "rpk cluster info --brokers=redpanda:9092 || exit 1"]
+      test: ["CMD-SHELL", "rpk cluster info --brokers=redpanda:9092 >/dev/null 2>&1 || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 10
     networks: [fraudnet]
 
-  redpanda-console:
-    image: docker.redpanda.com/vectorized/console:latest
+  kafka-ui:
+    image: provectuslabs/kafka-ui:latest
+    ports:
+      - "8080:8080"
     environment:
-      KAFKA_BROKERS: redpanda:9092
-      KAFKA_TLS_ENABLED: "false"
-      KAFKA_SASL_ENABLED: "false"
-      CONNECT_ENABLED: "false"
+      KAFKA_CLUSTERS_0_NAME: local
+      KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: redpanda:9092
     depends_on:
       - redpanda
-    ports:
-      - "8080:8080"   # Console UI
-    command:
-      - --listen-address=0.0.0.0:8080
-      - --kafka-brokers=redpanda:9092
     networks: [fraudnet]
 
   postgres:
@@ -72,8 +66,8 @@ services:
   grafana:
     image: grafana/grafana:11.1.4
     environment:
-      - GF_SECURITY_ADMIN_PASSWORD=admin
-      - GF_USERS_DEFAULT_THEME=light
+      GF_SECURITY_ADMIN_PASSWORD: admin
+      GF_USERS_DEFAULT_THEME: light
     volumes:
       - grafana_data:/var/lib/grafana
       - ./docker/grafana/provisioning/datasources:/etc/grafana/provisioning/datasources:ro
