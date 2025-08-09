@@ -1,6 +1,6 @@
 import asyncio, json, math, time, os
 from dataclasses import dataclass
-from typing import Deque, Dict, Optional, Tuple
+from typing import Deque, Dict, Optional
 from collections import deque
 
 from aiokafka import AIOKafkaConsumer, AIOKafkaProducer
@@ -9,55 +9,43 @@ import psycopg
 
 from src.common.config import settings
 from src.common.logging import get_logger
-
 from src.feature_store.features_graph import GraphFeatures
+from src.feature_store.utils import ensure_schema
 
 logger = get_logger("feature_store")
 
 # ---- Metrics
 FS_COUNTER = Counter("fs_records_total", "Feature records processed", ["status"])
-FS_LAT = Histogram("fs_calc_latency_seconds", "Feature calc latency", buckets=(.001,.005,.01,.025,.05,.1,.25,.5,1))
+FS_LAT = Histogram("fs_calc_latency_seconds", "Feature calc latency",
+                   buckets=(.001, .005, .01, .025, .05, .1, .25, .5, 1))
 FS_QUEUE = Gauge("fs_queue_depth", "Feature queue depth")
 
-# ---- PG DDL
-
+# ---- Base PG DDL (only create the table & mandatory columns).
+# Remaining columns are auto-added by ensure_schema().
 CREATE_SQL = """
 CREATE TABLE IF NOT EXISTS trade_features (
   ts_ms BIGINT NOT NULL,
   symbol TEXT NOT NULL,
   price REAL NOT NULL,
   quantity REAL NOT NULL,
-  vwap_30s REAL,
-  vwap_dev REAL,
-  vol_30s REAL,
-  trades_30s INT,
-  buy_ratio_30s REAL,
-  deg_cent_maker_60s REAL,
-  deg_cent_taker_60s REAL,
-  edge_count_60s REAL,
-  repeat_pair_10s REAL,
   PRIMARY KEY (ts_ms, symbol)
 );
 """
 
-INSERT_SQL = """
-INSERT INTO trade_features
-(ts_ms,symbol,price,quantity,vwap_30s,vwap_dev,vol_30s,trades_30s,buy_ratio_30s,
- deg_cent_maker_60s,deg_cent_taker_60s,edge_count_60s,repeat_pair_10s)
-VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s,%s)
-ON CONFLICT (ts_ms, symbol) DO NOTHING;
-"""
-
+# Insert covers both base and dynamic columns; we build it per-record at runtime.
+# (We keep an old static INSERT around only for illustration; not used.)
+# INSERT_SQL = ...
 
 def pg_conn():
     dsn = "postgresql://{u}:{p}@{h}:{port}/{db}".format(
-        u=os.getenv("POSTGRES_USER","fraud"),
-        p=os.getenv("POSTGRES_PASSWORD","fraud"),
-        h=os.getenv("POSTGRES_HOST","postgres"),
-        port=os.getenv("POSTGRES_PORT","5432"),
-        db=os.getenv("POSTGRES_DB","fraud"),
+        u=os.getenv("POSTGRES_USER", "fraud"),
+        p=os.getenv("POSTGRES_PASSWORD", "fraud"),
+        h=os.getenv("POSTGRES_HOST", "postgres"),
+        port=os.getenv("POSTGRES_PORT", "5432"),
+        db=os.getenv("POSTGRES_DB", "fraud"),
     )
     return psycopg.connect(dsn, autocommit=True)
+
 
 @dataclass
 class Trade:
@@ -65,6 +53,7 @@ class Trade:
     price: float
     qty: float
     is_buy: bool
+
 
 class Rolling30s:
     """Minimal allocation rolling window for latency < 100ms."""
@@ -86,7 +75,8 @@ class Rolling30s:
         self.n += 1
         self.sum_p += t.price
         self.sum_p2 += t.price * t.price
-        if t.is_buy: self.buys += 1
+        if t.is_buy:
+            self.buys += 1
         self._evict(t.ts)
 
     def _evict(self, now_ms: int):
@@ -98,16 +88,19 @@ class Rolling30s:
             self.n -= 1
             self.sum_p -= t.price
             self.sum_p2 -= t.price * t.price
-            if t.is_buy: self.buys -= 1
+            if t.is_buy:
+                self.buys -= 1
 
     def vwap(self) -> Optional[float]:
-        if self.sum_q <= 0: return None
+        if self.sum_q <= 0:
+            return None
         return self.sum_pq / max(self.sum_q, 1e-12)
 
     def vol(self) -> Optional[float]:
-        if self.n <= 1: return None
+        if self.n <= 1:
+            return None
         mu = self.sum_p / self.n
-        var = max((self.sum_p2 / self.n) - mu*mu, 0.0)
+        var = max((self.sum_p2 / self.n) - mu * mu, 0.0)
         return math.sqrt(var)
 
     def trade_count(self) -> int:
@@ -116,11 +109,12 @@ class Rolling30s:
     def buy_ratio(self) -> Optional[float]:
         return None if self.n == 0 else self.buys / self.n
 
+
 class FeatureStore:
     def __init__(self):
         self.by_symbol: Dict[str, Rolling30s] = {}
 
-    def update(self, symbol: str, trade: Trade) -> Dict[str, Optional[float]]:
+    def update_temporal(self, symbol: str, trade: Trade) -> Dict[str, Optional[float]]:
         r = self.by_symbol.get(symbol)
         if r is None:
             r = self.by_symbol[symbol] = Rolling30s()
@@ -129,21 +123,22 @@ class FeatureStore:
         vol30 = r.vol()
         trades30 = r.trade_count()
         buy_ratio = r.buy_ratio()
-        out = {
+        feats = {
             "vwap_30s": vwap30,
             "vol_30s": vol30,
             "trades_30s": trades30,
             "buy_ratio_30s": buy_ratio,
         }
-        # if we have VWAP, compute deviation
-        out["vwap_dev"] = None if vwap30 is None else (trade.price - vwap30) / vwap30
-        return out
+        feats["vwap_dev"] = None if vwap30 is None else (trade.price - vwap30) / vwap30
+        return feats
+
 
 async def run_feature_store():
     broker = settings.kafka_broker
     in_topic = os.getenv("FEATURES_INPUT_TOPIC", "trades.labeled")
     out_topic = os.getenv("FEATURES_OUTPUT_TOPIC", "features")
 
+    # Prometheus
     start_http_server(int(os.getenv("FEATURES_PROM_PORT", "8001")))
     logger.info("Feature Store Prometheus on :%s", os.getenv("FEATURES_PROM_PORT", "8001"))
 
@@ -164,7 +159,7 @@ async def run_feature_store():
     await producer.start()
     logger.info("feature_store consuming=%s -> producing=%s", in_topic, out_topic)
 
-    # ensure table
+    # Ensure base table exists once
     with pg_conn() as conn, conn.cursor() as cur:
         cur.execute(CREATE_SQL)
 
@@ -183,40 +178,42 @@ async def run_feature_store():
                             ts=int(d["ts_ms"]),
                             price=float(d["price"]),
                             qty=float(d.get("quantity") or d.get("qty") or 0.0),
-                            is_buy=not bool(d["is_buyer_maker"]),  # maker=false => buyer is taker (buy)
+                            is_buy=not bool(d["is_buyer_maker"]),  # maker=false => buyer is taker
                         )
-                        feats = FS.update(d["symbol"], trade)
-                        record = {
+                        # ---- build base record
+                        record: Dict[str, Optional[float]] = {
                             "ts_ms": trade.ts,
                             "symbol": d["symbol"],
                             "price": trade.price,
                             "quantity": trade.qty,
-                            **feats,
                         }
-
+                        # ---- temporal features
+                        record.update(FS.update_temporal(d["symbol"], trade))
+                        # ---- graph features
                         graph_feats = GF.update_and_features(
                             symbol=d["symbol"],
                             ts_ms=trade.ts,
                             price=trade.price,
                             qty=trade.qty,
                             is_buyer_maker=bool(d["is_buyer_maker"]),
-                            )
+                        )
                         record.update(graph_feats)
 
-
-                        # write to PG
+                        # ---- ensure schema & insert
                         with pg_conn() as conn, conn.cursor() as cur:
-                            
-                            cur.execute(INSERT_SQL, (
-                                record["ts_ms"], record["symbol"], record["price"], record["quantity"],
-                                record["vwap_30s"], record["vwap_dev"], record["vol_30s"],
-                                record["trades_30s"], record["buy_ratio_30s"],
-                                record.get("deg_cent_maker_60s"), record.get("deg_cent_taker_60s"),
-                                record.get("edge_count_60s"), record.get("repeat_pair_10s"),
-                                ))
+                            # Make sure all *feature* columns exist. Exclude base identifiers.
+                            dyn = {k: v for k, v in record.items() if k not in ("ts_ms", "symbol", "price", "quantity")}
+                            ensure_schema(cur, "trade_features", dyn)
 
+                            # Build a dynamic INSERT for exactly these keys (stable order)
+                            cols = ["ts_ms", "symbol", "price", "quantity", *sorted(dyn.keys())]
+                            placeholders = ", ".join(["%s"] * len(cols))
+                            col_list = ", ".join([f'"{c}"' for c in cols])
+                            sql = f'INSERT INTO trade_features ({col_list}) VALUES ({placeholders}) ON CONFLICT (ts_ms, symbol) DO NOTHING;'
+                            vals = [record[c] for c in cols]
+                            cur.execute(sql, vals)
 
-                        # publish compact to Kafka
+                        # ---- publish to Kafka (compact)
                         await producer.send_and_wait(out_topic, json.dumps(record, separators=(",", ":")).encode("utf-8"))
                         FS_COUNTER.labels(status="ok").inc()
                         FS_LAT.observe(time.perf_counter() - t0)
@@ -227,9 +224,11 @@ async def run_feature_store():
         await consumer.stop()
         await producer.stop()
 
+
 if __name__ == "__main__":
     try:
-        import uvloop; uvloop.install()
+        import uvloop
+        uvloop.install()
     except Exception:
         pass
     asyncio.run(run_feature_store())
