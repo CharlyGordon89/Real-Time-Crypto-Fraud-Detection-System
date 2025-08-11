@@ -1,5 +1,6 @@
 from prometheus_client import Counter, Histogram, Gauge
 
+
 INGEST_COUNTER = Counter(
     "ingest_messages_total", "Ingested messages", ["service", "status"]
 )
@@ -13,6 +14,20 @@ DROPPED_COUNTER = Counter(
 QUEUE_GAUGE = Gauge(
     "ingest_queue_depth", "Current ingestion queue depth", ["service"]
 )
+
+
+ab_decisions = Counter(
+    "ab_decisions_total",
+    "A/B decision outcome per record",
+    ["service", "route"],  # route in {"online","baseline","both","none"}
+)
+
+ab_tp = Counter("ab_tp_total", "True positives by model", ["service", "model"])       # model in {"online","baseline"}
+ab_fp = Counter("ab_fp_total", "False positives by model", ["service", "model"])
+ab_fn = Counter("ab_fn_total", "False negatives by model", ["service", "model"])
+
+ab_auc = Gauge("ab_auc", "Streaming ROC AUC by model", ["service", "model"])
+
 
 
 # === Core Metrics ===
